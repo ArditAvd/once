@@ -1,5 +1,9 @@
 {
-  "name": "never-say-it-twice",
+  "name": "once",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "Say it once: a project memory for Claude Code. Keeps decisions with their why, scopes rules to where they apply, learns from failures, expires stale rules, and blocks repeat violations.",
+  "author": { "name": "ArditAvd" },
+  "repository": "https://github.com/ArditAvd/once",
+  "license": "MIT",
+  "keywords": ["memory", "rules", "claude-md", "hooks"]
 }

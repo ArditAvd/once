@@ -1,0 +1,5 @@
+#!/bin/sh
+# once: the command Claude uses to save, list and manage project memories. Run `once help`.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+command -v python3 >/dev/null 2>&1 || { echo "once: python3 not found; nothing saved" >&2; exit 1; }
+exec python3 -s "$root/lib/main.py" "$@"

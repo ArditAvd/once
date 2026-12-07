@@ -1,0 +1,10 @@
+#!/bin/sh
+# once-hook <Event>: entry point for every once hook. Reads the hook JSON on stdin.
+# A hook must never break a session: if python3 is missing or anything fails, exit 0 and say nothing.
+case "$0" in */*) dir="${0%/*}" ;; *) dir=. ;; esac
+if ! command -v python3 >/dev/null 2>&1; then
+  while read -r _ 2>/dev/null; do :; done   # drain stdin without needing cat
+  exit 0
+fi
+python3 -s "$dir/../lib/main.py" hook "$1" 2>/dev/null
+exit 0
