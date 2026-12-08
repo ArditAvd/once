@@ -23,9 +23,43 @@ def _edit_texts(tool, ti):
     return []
 
 
+# Commands that only read or print: a rule's command named in their arguments is not run.
+INERT = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat", "less", "more", "head", "tail",
+         "wc", "ls", "man", "which", "type", "whereis", "file", "stat", "diff", "cmp", "jq", "yq", "tree",
+         "history", "alias", "help", "test", "[", "true", "false", "#"}
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\2[ \t]*(?=\n|$)|$)", re.S)
+_QUOTED = re.compile(r"(?<![\w$])(-c|eval)?(\s*)('[^']*'|\"(?:[^\"\\]|\\.)*\")")
+_SEGMENT = re.compile(r"(&&|\|\||;|\||\n|\(|\)|`|\$\()")
+_PREFIX = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+|sudo\s+|time\s+|env\s+|command\s+|exec\s+|nohup\s+)*")
+
+
+def shell_view(cmd):
+    """The parts of a command that would run: text in quotes, heredoc bodies and comments are blanked out
+    (except a string given to sh -c / eval, which runs), and segments that only read or print
+    (grep, echo, cat, ...) are dropped. So `git commit -m "no rm -rf dist"` or `grep 'npm test' notes`
+    never counts as running the command."""
+    c = _HEREDOC.sub(lambda m: "<<" + m.group(2) + "\n", cmd or "")
+    c = _QUOTED.sub(lambda m: m.group(0) if m.group(1) else m.group(2) + "''", c)
+    c = re.sub(r"(^|\s)#[^\n]*", r"\1", c)
+    # an -c / eval string runs: unwrap its quotes
+    c = re.sub(r"(-c|eval)\s*(['\"])(.*?)\2", lambda m: "; " + m.group(3) + " ;", c, flags=re.S)
+    parts = _SEGMENT.split(c)
+    keep = []
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        w = _PREFIX.sub("", seg).split()
+        if w and w[0].rsplit("/", 1)[-1] in INERT:
+            seg = ""
+        keep.append(seg)
+        if i + 1 < len(parts):
+            keep.append(" " + parts[i + 1] + " ")
+    return "".join(keep)
+
+
 def breaches(mems, tool, ti, relpath):
     """Live memories whose matcher this tool call breaks."""
     out = []
+    view = None
     for m in mems:
         mt = m.get("match") or {}
         if m["enforce"] == "off" or not mt:
@@ -33,7 +67,11 @@ def breaches(mems, tool, ti, relpath):
         if tool == "Bash":
             rx = M.py_regex(mt.get("bash"))
             cmd = ti.get("command") or ""
-            if rx and not _OWN_CMD.search(cmd) and rx.search(cmd):
+            if not rx or _OWN_CMD.search(cmd):
+                continue
+            if view is None:
+                view = shell_view(cmd)
+            if rx.search(view):
                 out.append(m)
         elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
             if not (mt.get("path") or mt.get("content")) or relpath is None:
@@ -54,14 +92,19 @@ def rule_text(m):
         S.source_text(m, with_quote=True), S.where_text(m), m["id"])
 
 
-def check(root, mems, tool, ti, relpath):
-    """Count breaches. Returns (deny_reason or None, reminder or None)."""
+def check(root, mems, tool, ti, relpath, override=False):
+    """Count breaches. Returns (deny_reason or None, reminder or None).
+    Never denies when the user just asked for an exception (override), or for a memory that may be
+    stale (needs_review): a wrong block costs more than a missed one."""
     denied, reminded = [], []
     for m in breaches(mems, tool, ti, relpath):
+        if override:
+            S.history(root, "allowed by the user's explicit exception: %s (%s)" % (m["id"], tool))
+            continue
         prior = m["violations"]
         m["violations"] = prior + 1
         S.save(root, m)
-        if m["enforce"] == "block" or prior >= 1:
+        if (m["enforce"] == "block" or prior >= 1) and m["status"] == "active":
             denied.append(m)
             S.history(root, "blocked breach #%d of %s: %s" % (m["violations"], m["id"], tool))
         else:
@@ -100,3 +143,16 @@ def derive_bash_matcher(statement):
         return None  # a file path, not a command
     from .learn import command_matcher
     return command_matcher(cmd)
+
+
+_PLAIN_CMD = re.compile(r"^[\w./@:+=-]+(?: [\w./@:+=-]+)*$")
+
+
+def bash_matcher_from_user(text):
+    """A --match-bash value that is a plain command ("npm", "git push --force") is anchored at a command
+    position, so it never fires on `pnpm`, `grep npm` or a file name. Real regexes are kept as given."""
+    t = " ".join((text or "").split())
+    if t and _PLAIN_CMD.match(t):
+        from .learn import command_matcher
+        return command_matcher(t)
+    return text

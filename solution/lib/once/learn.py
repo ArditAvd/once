@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import time
@@ -37,7 +38,7 @@ INTENTS = [
 ENV_ERROR = re.compile(
     r"command not found|not found|missing script|no script|unknown (?:command|option|script|flag)|unrecognized|"
     r"no such file or directory|enoent|modulenotfounderror|no module named|cannot find module|is not recognized|"
-    r"not installed|could not determine executable|err_pnpm|no such command|no rule to make target|usage:|"
+    r"not installed|could not determine executable|err_pnpm|no such command|no rule to make target|no targets specified|no makefile|usage:|"
     r"invalid (?:choice|option|argument)|does not exist|unsupported|eresolve|ebadengine|lockfile|"
     r"permission denied|not a git repository|requires|version|exit code 127", re.I)
 SIG_LINE = re.compile(r"error|err!|not found|cannot|can't|failed|missing|denied|unknown|no such|invalid|"
@@ -120,6 +121,18 @@ def command_matcher(c):
             + r"\s+".join(parts) + r"(?=$|[\s;&|)])")
 
 
+MANIFESTS = ("package.json", "Makefile", "justfile", "pyproject.toml", "Cargo.toml", "composer.json",
+             "Gemfile", "go.mod", "build.gradle", "pom.xml", "Taskfile.yml", "deno.json")
+
+
+def _manifests(root):
+    """The files that define the project's commands. If one changes, the lesson may be stale: it is then
+    flagged needs_review and reminds instead of blocking."""
+    from .expiry import blob_hash
+    return [{"path": f, "blob": blob_hash(os.path.join(root, f)) or ""}
+            for f in MANIFESTS if os.path.isfile(os.path.join(root, f))]
+
+
 def _failures(root):
     return S.state_get(root, "failures", []) or []
 
@@ -162,6 +175,7 @@ def _repeat_lesson(root, f, session):
         "why": "it failed twice with the same error: %s" % f["sig"],
         "source": _source(session, "failed twice: " + f["cmd"]),
         "match": {"bash": _bash_matcher(f["core"])}, "enforce": "warn",
+        "cites": _manifests(root),
     })
     saved, _, _ = S.upsert(root, m)
     return saved
@@ -198,7 +212,8 @@ def record_success(root, cmd, session):
         "statement": "To %s in this project, run `%s`, not `%s`." % (it, c, hit["core"]),
         "why": "`%s` failed: %s" % (hit["core"], hit["sig"]),
         "source": _source(session, "failed: %s | worked: %s" % (hit["cmd"], R.redact(cmd)[:120])),
-        "match": {"bash": _bash_matcher(hit["core"])}, "enforce": "block",
+        "match": {"bash": _bash_matcher(hit["core"])}, "enforce": "warn",
+        "cites": _manifests(root),
     })
     mems = S.load_all(root)
     replaces = [x["id"] for x in mems if x["status"] in S.LIVE and x["key"] == "fails-" + util.slug(hit["core"], 40)]

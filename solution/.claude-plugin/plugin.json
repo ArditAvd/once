@@ -1,6 +1,6 @@
 {
   "name": "once",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Say it once: a project memory for Claude Code. Keeps decisions with their why, scopes rules to where they apply, learns from failures, expires stale rules, and blocks repeat violations.",
   "author": { "name": "ArditAvd" },
   "repository": "https://github.com/ArditAvd/once",

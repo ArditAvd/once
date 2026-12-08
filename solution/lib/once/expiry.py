@@ -241,6 +241,8 @@ def drift(root, m):
         if not p:
             continue
         h = blob_hash(os.path.join(root, p))
+        if not c.get("blob"):
+            continue  # it did not exist when the rule was saved (e.g. a lockfile still to come): not drift
         if h is None:
             reasons.append("cited file %s no longer exists" % p)
         elif c.get("blob") and h != c["blob"]:

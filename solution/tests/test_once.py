@@ -99,7 +99,9 @@ class Project:
         out = []
         for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
             meta = {}
-            for line in open(os.path.join(d, n)).read().split("---")[1].strip().splitlines():
+            with open(os.path.join(d, n)) as fh:
+                head = fh.read().split("---")[1]
+            for line in head.strip().splitlines():
                 k, _, v = line.partition(":")
                 meta[k.strip()] = json.loads(v)
             if status is None or meta["status"] == status:
@@ -112,7 +114,8 @@ class Project:
         for base in (".once", ".claude"):
             for dp, _, fs in os.walk(os.path.join(self.dir, base)):
                 for f in fs:
-                    chunks.append(open(os.path.join(dp, f), errors="replace").read())
+                    with open(os.path.join(dp, f), errors="replace") as fh:
+                        chunks.append(fh.read())
         chunks.append(self.read("CLAUDE.md") or "")
         return "\n".join(chunks)
 
@@ -517,7 +520,9 @@ class Job4Learn(Base):
         self.assertIn("npm test", m["source"]["quote"])
         line = [l for l in self.p.read("CLAUDE.md").splitlines() if "pnpm test:unit" in l][0]
         self.assertIn("Why: `npm test` failed", line)
-        # next time, the failing command is stopped before it runs
+        # next time: a reminder that names the right command; from then on it is stopped before it runs
+        self.assertIn("pnpm test:unit", ctx(self.p.hook("PreToolUse", tool_name="Bash",
+                                                         tool_input={"command": "npm test"})))
         self.assertIn("pnpm test:unit", deny_reason(self.p.hook("PreToolUse", tool_name="Bash",
                                                                  tool_input={"command": "npm test"})))
         self.assertIsNone(self.p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "pnpm test:unit"}))
@@ -666,6 +671,124 @@ class Job2Expire(Base):
         self.start()
         self.assertEqual(self.status("pnpm test:unit"), "needs_review")
         self.assertEqual(self.status("Helpers"), "needs_review")
+
+
+# ---------------- M7: hardening against things we have not seen ----------------
+
+class Hardening(Base):
+    def bash(self, cmd):
+        return self.p.hook("PreToolUse", tool_name="Bash", tool_input={"command": cmd})
+
+    def test_casual_decisions_are_spotted(self):
+        for prompt in [
+            "eh let's keep tabs here", "stop using moment, we moved to date-fns",
+            "ignore the old api until friday", "we're on pnpm now", "use vitest for tests, jest is gone",
+            "tabs not spaces", "let's go with postgres for this", "switched to ruff, black is out",
+            "nobody uses yarn here anymore", "just use fetch, axios is banned", "no more lodash",
+            "freeze the payments module till january", "we dropped redux in favor of zustand",
+            "heads up: main is protected, open PRs against develop", "date-fns over moment",
+            "i'd rather you use async/await than .then chains", "no, it's pnpm not npm",
+        ]:
+            out = ctx(self.p.hook("UserPromptSubmit", prompt=prompt))
+            self.assertTrue("decision" in out or "correction" in out, prompt)
+
+    def test_task_instructions_only_hint_and_never_cost_a_stop(self):
+        out = ctx(self.p.hook("UserPromptSubmit", prompt="don't touch the migrations folder"))
+        self.assertIn("If this message sets a lasting rule", out)
+        self.assertIsNone(self.p.hook("Stop", stop_hook_active=False))
+
+    def test_everyday_prompts_stay_quiet(self):
+        for prompt in ["stop the dev server", "ignore that last error, try again", "no worries, thanks",
+                       "keep going", "let's look at the logs", "should we switch to pnpm?",
+                       "I never remember the deploy command, what is it?", "never mind, revert that",
+                       "update moment to the latest version", "add tabs to the settings page"]:
+            self.assertIsNone(self.p.hook("UserPromptSubmit", prompt=prompt), prompt)
+
+    def _armed(self):
+        self.p.once("save", "--statement", "Never run `rm -rf dist`, use `npm run clean`", "--why", "clean wipes .cache too")
+        self.assertIn("Reminder", ctx(self.bash("rm -rf dist")))  # breach 1: armed, next one blocks
+
+    def test_harmless_commands_that_mention_a_rule_are_never_blocked(self):
+        self._armed()
+        for cmd in ['git commit -m "stop using rm -rf dist"', "grep -rn 'rm -rf dist' scripts/",
+                    "echo rm -rf dist", "rm -rf dist-old", "ls dist && cat dist/index.js", "npm run clean",
+                    "cat > notes.md <<'EOF'\nnever rm -rf dist\nEOF", "# rm -rf dist\nnpm run clean",
+                    "git log --grep='rm -rf dist'"]:
+            out = self.bash(cmd)
+            self.assertEqual(deny_reason(out), "", cmd)
+            self.assertNotIn("Reminder", ctx(out), cmd)
+        self.assertEqual(self.p.memories()[0]["violations"], 1)
+        for cmd in ["rm -rf dist", "cd web && rm -rf dist", 'bash -c "rm -rf dist"', "sudo rm -rf dist"]:
+            self.assertIn("Blocked", deny_reason(self.bash(cmd)), cmd)
+
+    def test_plain_word_matcher_is_anchored_to_a_command(self):
+        self.p.once("save", "--statement", "Use pnpm, not npm", "--why", "lockfile", "--match-bash", "npm",
+                    "--enforce", "block")
+        for cmd in ["pnpm install", "grep npm package.json", "cat npm-debug.log", "pnpm add npm-run-all"]:
+            self.assertEqual(deny_reason(self.bash(cmd)), "", cmd)
+        self.assertIn("Blocked", deny_reason(self.bash("npm install")))
+
+    def test_explicit_exception_from_the_user_is_not_blocked(self):
+        self._armed()
+        self.p.hook("UserPromptSubmit", prompt="I know the rule, but run rm -rf dist anyway, just this once")
+        self.assertEqual(deny_reason(self.bash("rm -rf dist")), "")
+        self.assertIn("exception", self.p.read(".once/history.log"))
+        self.p.hook("UserPromptSubmit", prompt="ok now clean up the build output")
+        self.assertIn("Blocked", deny_reason(self.bash("rm -rf dist")))
+
+    def test_rule_that_may_be_stale_reminds_instead_of_blocking(self):
+        self.p.write("package.json", '{"scripts": {"clean": "rm -rf dist .cache"}}')
+        self.p.commit()
+        self.p.once("save", "--statement", "Never run `rm -rf dist`, use `npm run clean`", "--why", "cache",
+                    "--cites", "package.json", "--enforce", "block")
+        self.p.write("package.json", '{"scripts": {}}')
+        self.p.commit()
+        self.p.hook("SessionStart", source="startup")
+        self.assertEqual(self.p.memories()[0]["status"], "needs_review")
+        out = self.bash("rm -rf dist")
+        self.assertEqual(deny_reason(out), "")
+        self.assertIn("Reminder", ctx(out))
+
+    def test_learned_lesson_goes_stale_when_the_scripts_change(self):
+        self.p.write("package.json", '{"scripts": {"test:unit": "node --test"}}')
+        self.p.commit()
+        self.p.hook("PostToolUseFailure", tool_name="Bash", tool_input={"command": "npm test"},
+                    error='Exit code 1\nnpm error Missing script: "test"')
+        self.p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "npm run test:unit"})
+        self.assertEqual(self.p.memories()[0]["cites"][0]["path"], "package.json")
+        self.p.write("package.json", '{"scripts": {"test": "node --test"}}')
+        self.p.commit()
+        self.p.hook("SessionStart", source="startup")
+        self.assertEqual(self.p.memories()[0]["status"], "needs_review")
+        for _ in range(2):
+            self.assertEqual(deny_reason(self.bash("npm test")), "")
+
+    def test_citing_a_file_that_does_not_exist_yet_is_not_drift(self):
+        out = self.p.once("save", "--statement", "Use bun; the lockfile is `bun.lockb`", "--why", "faster",
+                          "--cites", "bun.lockb")
+        self.assertIn("not watched", out)
+        self.p.hook("SessionStart", source="startup")
+        self.assertEqual(self.p.memories()[0]["status"], "active")
+
+    def test_secret_said_in_chat_is_never_stored(self):
+        key = "stg" + "_k3y_" + "9fQ2"
+        prompt = "our staging key is %s, never commit it" % key
+        out = ctx(self.p.hook("UserPromptSubmit", prompt=prompt))
+        self.assertIn("secret value", out)
+        # Claude saves the rule but copies the value: the hook stops it (read from the transcript, never stored)
+        tr = os.path.join(self.p.dir, "t.jsonl")
+        with open(tr, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n")
+        cmd = "%s save --statement 'Never commit the staging key %s' --why 'it is a secret'" % (ONCE, key)
+        self.assertIn("secret value", deny_reason(self.bash(cmd)))
+        # even if it got through, the store masks it ("key is X" form)
+        self.p.once("save", "--statement", "Never commit the staging key", "--why", "it is a secret",
+                    "--quote", prompt)
+        self.p.hook("Stop", stop_hook_active=False)
+        self.assertNotIn(key, self.p.all_text())
+        self.assertIn("Never commit the staging key", self.p.read("CLAUDE.md"))
+        self.assertIn("[REDACTED]", json.dumps(self.p.memories()[0]))
+        self.assertNotIn(key, json.dumps(self.p.memories()))
 
 
 if __name__ == "__main__":

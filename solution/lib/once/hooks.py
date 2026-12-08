@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from . import compile as C
@@ -18,6 +19,11 @@ from . import util
 
 ONCE_CMD = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts", "once")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+# "do it anyway", "just this once", "I know the rule, but", "override the rule", "make an exception"
+OVERRIDE = re.compile(
+    r"\b(?:anyway|anyways|regardless|just this (?:once|time)|this one time|make an exception|exception to|"
+    r"override|ignore the (?:rule|once)|despite the rule|i know (?:the|it'?s a|about the) rule|"
+    r"(?:the )?rule doesn'?t apply|i'?m sure|i really want|yes,? (?:do|run) it)\b", re.I)
 
 STANDING = (
     "[once] This project keeps a memory with the `once` plugin. The `once` command is: \"%s\" "
@@ -102,8 +108,20 @@ def user_prompt(root, data):
     prompt = data.get("prompt") or ""
     parts = []
 
+    # job 6: the user explicitly asks for an exception to a rule -> no deny this turn
+    S.state_put(root, "prompt", {"session": _session(data), "override": bool(OVERRIDE.search(prompt))})
+
+    said = R.said_secrets(prompt)
+    if said:
+        parts.append("[once] The user's message contains a secret value. Never copy it into `once save` "
+                     "(statement, why, quote) or into any file: refer to it by name (e.g. \"the staging key\"). "
+                     "once redacts what it stores, and blocks a save that holds the value.")
+
     kind = D.classify(prompt)
-    if kind:
+    if kind == "maybe":
+        parts.append("[once] If this message sets a lasting rule for the project (not just for this task), save it "
+                     "with `once save` (see the instruction from session start). If it is only for this task, ignore this.")
+    elif kind:
         quote = R.redact(" ".join(prompt.split()))[:300]
         S.state_put(root, "pending", {"session": _session(data), "kind": kind, "quote": quote, "at": util.now_iso()})
         if kind == "correction":
@@ -147,6 +165,42 @@ def _edit_path(data):
     return ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
 
 
+ONCE_RE = re.compile(r"scripts/once[\"']?\s|(?:^|[\s;&|])once\s+save\b")
+
+
+def _said_in_session(data, max_bytes=262144):
+    """Secret values the user said in this session's recent messages (read from the transcript tail;
+    nothing is stored)."""
+    path = data.get("transcript_path") or ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            raw = f.read().decode("utf-8", "replace")
+    except (OSError, TypeError):
+        return []
+    found = []
+    for line in raw.splitlines():
+        if '"user"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        msg = ev.get("message") or {}
+        if ev.get("type") != "user" and msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        texts = [content] if isinstance(content, str) else [
+            c.get("text", "") for c in (content or []) if isinstance(c, dict) and c.get("type") == "text"]
+        for t in texts:
+            for v in R.said_secrets(t):
+                if v not in found:
+                    found.append(v)
+    return found
+
+
 def pre_tool(root, data):
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
@@ -154,9 +208,22 @@ def pre_tool(root, data):
     live = _live(root)
     relp = M.rel(root, _edit_path(data)) if tool in EDIT_TOOLS else None
 
+    # never store a secret the user said in chat: a `once save` that copies one is stopped
+    if tool == "Bash" and ONCE_RE.search(ti.get("command") or ""):
+        leaked = [v for v in _said_in_session(data) if re.search(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])",
+                                                                   ti.get("command") or "")]
+        if leaked:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason":
+                "[once] This save would store a secret value the user said in chat. Run it again without the "
+                "value: refer to it by name (e.g. \"the staging key\"), in the statement, why and quote."}}))
+            return
+
     # job 6: matchers. Deny from the second breach (or at once for enforce: block).
     if tool == "Bash" or tool in EDIT_TOOLS:
-        deny, remind = E.check(root, live, tool, ti, relp)
+        p = S.state_get(root, "prompt", {}) or {}
+        override = bool(p.get("override")) and p.get("session") == _session(data)
+        deny, remind = E.check(root, live, tool, ti, relp, override)
         if deny:
             sys.stdout.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": deny}}))

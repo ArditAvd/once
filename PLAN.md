@@ -61,3 +61,15 @@ M1 skeleton + `plugin validate` → M2 jobs 1, 5 + redaction → M3 job 3 → M4
 - M4: generated command matchers only match at a command position, so `grep npm package.json` is not a breach; our own `once` CLI is never matched. Lessons learned from a fixed command are `enforce: block` (the deny says what to run instead).
 - M5: lessons are saved by the hooks themselves. A fix becomes a lesson only when the failure looked environmental (missing script, command not found, ...) and the working command has a different core, so a failing test followed by a different test run is not a lesson.
 - M6: drift hashes cited files like `git hash-object` (no git call); `once verify <id>` clears needs_review.
+- M7: casual phrasings. Detection now works per sentence, with three outcomes:
+  - **decision** and **correction** arm the Stop net;
+  - **maybe** ("don't touch X", which can be meant for one task) only adds a hint;
+  - **questions** are skipped.
+- M7: no wrong blocks.
+  - Bash matchers see only what runs: quotes, heredocs, comments and grep/echo/cat arguments are blanked out, while `sh -c` and `eval` strings are kept.
+  - A plain `--match-bash` word is anchored to a command position.
+  - `needs_review` rules only remind.
+  - An explicit exception in the prompt ("anyway", "just this once") allows the action and logs it.
+  - Learned lessons are now `warn` and cite the project's command files, so a changed `package.json` makes them stale (they remind, never block).
+- M7: a secret said in chat ("our staging key is X") is masked by `redact` even when it is short. A `once save` that copies it is denied: the hook reads the user's messages from the transcript tail and stores nothing.
+- M7: a cited file that did not exist when the rule was saved is not drift.

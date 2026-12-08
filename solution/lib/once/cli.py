@@ -14,7 +14,7 @@ from . import expiry as X
 from . import match as M
 from . import util
 
-HELP = """once: say it once. A project memory for Claude Code.
+HELP = r"""once: say it once. A project memory for Claude Code.
 
   once save --statement "..." --why "..." [options]   save or update a memory
   once list [--all]                                    list memories (live ones unless --all)
@@ -41,7 +41,8 @@ save options:
   --key KEY                      short stable subject, e.g. package-manager; saving the same key again
                                  replaces the old memory
   --replaces ID                  this changes an earlier memory (ids are shown as `[id]` in CLAUDE.md)
-Regexes are Python syntax (\s, \b), e.g. --match-bash "(^|[;&|\s])npm\s".
+Regexes are Python syntax (\s, \b). A plain command (--match-bash "npm" or "git push --force") is matched
+only where it runs as a command, never inside quotes, grep or echo.
 Saving the same statement again updates it (e.g. to add the reason later); a changed rule on the same
 subject replaces the old one, so never leave two contradicting rules.
 """
@@ -100,6 +101,9 @@ def build_memory(root, a):
                 cites.append(p)
     m["cites"] = [{"path": p, "blob": ""} for p in cites]
     X.refresh_cites(root, m)
+    for c in m["cites"]:
+        if not c["blob"]:
+            print("note: cited file %s does not exist (yet), so it is not watched for drift" % c["path"])
     m["expires_when"] = [e.strip() for e in (a.expires or []) if e.strip()]
     match = {}
     if not (a.match_bash or a.match_path or a.match_content) and m["type"] in ("rule", "decision"):
@@ -107,7 +111,7 @@ def build_memory(root, a):
         if derived:
             a.match_bash = derived
     if a.match_bash:
-        match["bash"] = a.match_bash
+        match["bash"] = E.bash_matcher_from_user(a.match_bash)
     if a.match_path:
         match["path"] = a.match_path
     if a.match_content:

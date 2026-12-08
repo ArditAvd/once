@@ -42,6 +42,17 @@ _SECRET_ASSIGN_RE = re.compile(
 # Env-style assignment with an upper-case key: FOO=value. The value is masked unless it is short and plain.
 _ENV_ASSIGN_RE = re.compile(r"(\b[A-Z][A-Z0-9_]{1,}=)(\"[^\"]*\"|'[^']*'|[^\s;&|]+)")
 _PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9._/:\-]{0,20}$")
+# A secret said in plain words: "our staging key is abc123", "the db password was hunter2".
+# The value is masked whatever it looks like (short or not), unless it is an ordinary word.
+_SAID_RE = re.compile(
+    r"(?i)(\b(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|key|token|secret|password|passwd|"
+    r"passphrase|pwd|credentials?|creds|cookie|dsn|connection string|conn(?:ection)? str(?:ing)?)"
+    r"\s*(?:is now|is set to|is|was|=|:|->|reads)\s+)([\"'`]?)([^\s\"'`,;()]+)\2")
+_SAID_STOP = set("""a an the in on at to for from by of under inside into stored kept saved required missing set
+unset not no never always still also now same different empty null none nil undefined valid invalid wrong right
+correct expired rotated revoked fine ok okay there here defined secret private sensitive somewhere elsewhere
+managed handled loaded read passed injected provided generated given shared available needed used called named
+like just only being been too very really important optional mandatory below above""".split())
 # Candidate high-entropy strings
 _CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/=_\-]{24,}")
 
@@ -84,6 +95,44 @@ def _mask_high_entropy(m):
     return MASK if _looks_random(tok) else tok
 
 
+def _said_value_ok(v):
+    """An ordinary word or an env var name after "key is": not a secret value."""
+    w = v.rstrip(".!?:")
+    return (w.lower() in _SAID_STOP or len(w) < 2 or re.fullmatch(r"[A-Z][A-Z0-9_]*_[A-Z0-9_]+", w) is not None
+            or re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", w) is not None or w == MASK)
+
+
+def _said_skip(m):
+    """After "is"/"was" any value counts; after ":" or "=" only a value that looks like a key or password
+    (a digit, or _ + / = .), so "key: package-manager" or "token: see below" are left alone."""
+    v = m.group(3)
+    if _said_value_ok(v):
+        return True
+    sep = m.group(1).rstrip().split()[-1] if m.group(1).split() else ""
+    if sep.endswith((":", "=", "->")) and not re.search(r"[0-9_+/=.]", v.rstrip(".!?:")):
+        return True
+    return False
+
+
+def _said_sub(m):
+    if _said_skip(m):
+        return m.group(0)
+    return m.group(1) + m.group(2) + MASK + m.group(2)
+
+
+def said_secrets(text):
+    """Secret values said in plain words in text (for checking they are not copied elsewhere)."""
+    out = []
+    for m in _SAID_RE.finditer(text or ""):
+        v = m.group(3).rstrip(".!?:")
+        if not _said_skip(m) and v not in out:
+            out.append(v)
+    for m in _TOKEN_RE.finditer(text or ""):
+        if m.group(0) not in out:
+            out.append(m.group(0))
+    return out
+
+
 def _env_sub(m):
     key, val = m.group(1), m.group(2)
     bare = val.strip("\"'")
@@ -101,6 +150,7 @@ def redact(text):
     t = _BEARER_RE.sub(lambda m: m.group(1) + MASK, t)
     t = _SECRET_ASSIGN_RE.sub(lambda m: m.group(1) + MASK, t)
     t = _ENV_ASSIGN_RE.sub(_env_sub, t)
+    t = _SAID_RE.sub(_said_sub, t)
     t = _CANDIDATE_RE.sub(_mask_high_entropy, t)
     return t
 
