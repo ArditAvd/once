@@ -6,5 +6,9 @@ if ! command -v python3 >/dev/null 2>&1; then
   while read -r _ 2>/dev/null; do :; done   # drain stdin without needing cat
   exit 0
 fi
-python3 -s "$dir/../lib/main.py" hook "$1" 2>/dev/null
+if [ -n "$ONCE_DEBUG" ]; then
+  python3 -s "$dir/../lib/main.py" hook "$1"
+else
+  python3 -s "$dir/../lib/main.py" hook "$1" 2>/dev/null
+fi
 exit 0

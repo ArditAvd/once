@@ -23,8 +23,13 @@ LIVE = ("active", "needs_review")
 
 
 def is_global(m):
-    """Not tied to a folder: goes in CLAUDE.md (task keywords only add a 'when' to the line)."""
-    return not scoped_paths(m)
+    """Applies everywhere: no folder and no task keywords. Only these go in CLAUDE.md."""
+    return not scoped_paths(m) and not m["applies_to"]["keywords"]
+
+
+def is_task_only(m):
+    """Applies to certain tasks only: kept out of every compiled file, injected when a prompt matches."""
+    return not scoped_paths(m) and bool(m["applies_to"]["keywords"])
 
 
 def scoped_paths(m):
@@ -71,19 +76,16 @@ def build_block(mems):
     items = _order(_dedupe([m for m in mems if m["status"] in LIVE and is_global(m)]))
     if not items:
         return None
-    everywhere = [m for m in items if not m["applies_to"]["keywords"]]
-    tasks = [m for m in items if m["applies_to"]["keywords"]]
     head = [
         BEGIN,
         "## Project memory (kept by the `once` plugin)",
         "Rules agreed in this project. Each says why, who said it and when, and where it applies. "
+        "Folder rules live in `.claude/rules/once-*.md`; task rules are added when a task needs them. "
         "Change them with `once save` / `once retire <id>`, not by hand: this block is rebuilt from `.once/memory/`.",
         "",
     ]
     room = BLOCK_BUDGET - len(head) - 1  # minus END
-    body = [line(m) for m in everywhere]
-    if tasks:
-        body += (["", "Only for these tasks:"] if everywhere else ["Only for these tasks:"]) + [line(m) for m in tasks]
+    body = [line(m) for m in items]
     if len(body) > room:
         hidden = len(body) - (room - 1)
         body = body[: room - 1] + ["- ...and %d more in `.once/memory/` (run `once list`)." % hidden]

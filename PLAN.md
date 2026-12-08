@@ -52,3 +52,9 @@ Every write goes through `redact.py`: known token patterns (the same set `./chec
 ## Milestones
 
 M1 skeleton + `plugin validate` → M2 jobs 1, 5 + redaction → M3 job 3 → M4 job 6 → M5 job 4 → M6 job 2 → M7 hook tests + multi-session e2e on a scratch repo → M8 README, `./check`, demo script → M9 extensions (a failing command becomes an instruction, retiring unused rules, a check-backed rule, `/once:status`). I commit to `main` after each one.
+
+## Notes from building
+
+- M3 change: rules with only task keywords are kept out of CLAUDE.md and every rules file; UserPromptSubmit adds them when the prompt mentions a keyword. Only repo-wide rules go in CLAUDE.md.
+- End-to-end runs must use a project outside Claude Code's temp folder: `claude -p` does not load the project CLAUDE.md there.
+- Tests: `sh solution/tests/run_tests.sh` (stdlib unittest, one scratch git repo per test; fake secrets built at runtime).

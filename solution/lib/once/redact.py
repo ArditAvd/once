@@ -29,7 +29,7 @@ _TOKEN_PATTERNS = [
 ]
 _TOKEN_RE = re.compile("|".join("(?:%s)" % p for p in _TOKEN_PATTERNS))
 
-# scheme://user:password@host  ->  scheme://user:[REDACTED]@host
+# a URL with a password (scheme, "://", user, ":", password, "@", host): the password is masked
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]+:)([^/\s@]+)(@)")
 # Authorization headers
 _BEARER_RE = re.compile(r"\b((?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=\-]{8,})", re.I)
@@ -67,7 +67,7 @@ def _looks_random(tok):
     # snake_case / kebab-case identifiers made of short parts, e.g. test_user_auth_flow_v2 or
     # use-pnpm-not-npm-d3e780: not a key. (Keys are long unbroken runs; UUIDs keep a 12-char part.)
     parts = re.split(r"[_\-]", tok)
-    if len(parts) >= 3 and all(0 < len(p) <= 8 for p in parts):
+    if len(parts) >= 3 and all(re.fullmatch(r"[a-z]{1,20}|[A-Z]?[a-z]{1,20}|[A-Za-z0-9]{1,8}", p) for p in parts):
         return False
     hexish = re.fullmatch(r"[0-9a-fA-F]+", tok) is not None
     if hexish:

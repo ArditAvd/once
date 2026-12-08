@@ -6,6 +6,7 @@ import sys
 
 from . import compile as C
 from . import store as S
+from . import match as M
 from . import util
 
 HELP = """once: say it once. A project memory for Claude Code.
@@ -15,6 +16,7 @@ HELP = """once: say it once. A project memory for Claude Code.
   once show <id>                                       print one memory
   once retire <id> [--reason "..."]                    mark a memory expired
   once compile                                         rebuild CLAUDE.md block and .claude/rules/once-*.md
+  once dismiss                                         the last message held no lasting decision
 
 save options:
   --type decision|rule|lesson|incident|playbook|map    (default: rule)
@@ -27,10 +29,15 @@ save options:
   --cites "path/to/file"         files the rule is about (used to notice drift)
   --expires "branch_merged:redesign" | "tag:v2.0" | "file_exists:P" | "file_absent:P" |
             "dep:react>=19" | "date:2027-01-31"   (repeatable)
-  --match-bash REGEX             command that breaks this rule
+  --match-bash REGEX             command that breaks this rule (Python regex)
   --match-path GLOB --match-content REGEX   edit that breaks this rule
   --enforce off|warn|block       warn: remind, then block from the second breach (default when a matcher is set)
-  --key KEY                      stable key; saving the same key again replaces the old memory
+  --key KEY                      short stable subject, e.g. package-manager; saving the same key again
+                                 replaces the old memory
+  --replaces ID                  this changes an earlier memory (ids are shown as `[id]` in CLAUDE.md)
+Regexes are Python syntax (\s, \b), e.g. --match-bash "(^|[;&|\s])npm\s".
+Saving the same statement again updates it (e.g. to add the reason later); a changed rule on the same
+subject replaces the old one, so never leave two contradicting rules.
 """
 
 
@@ -61,6 +68,7 @@ def _save_parser():
     p.add_argument("--enforce", default="")
     p.add_argument("--key", default="")
     p.add_argument("--id", default="")
+    p.add_argument("--replaces", action="append")
     return p
 
 
@@ -99,12 +107,31 @@ def cmd_save(root, argv):
     if not a.statement.strip():
         print("once save: --statement is required", file=sys.stderr)
         return 2
-    m = S.save(root, build_memory(root, a))
+    for flag, rx in (("--match-bash", a.match_bash), ("--match-content", a.match_content)):
+        if rx and M.py_regex(rx) is None:
+            print("once save: %s is not a valid Python regex: %r" % (flag, rx), file=sys.stderr)
+            return 2
+    m, action, suggestions = S.upsert(root, build_memory(root, a), _csv(a.replaces))
+    S.state_put(root, "pending", {})  # the decision this turn spotted is now saved
     changed = C.compile_all(root)
-    print("saved %s (%s): %s" % (m["id"], m["type"], m["statement"]))
+    print("%s %s (%s): %s" % ("saved" if action == "created" else action.split()[0], m["id"], m["type"], m["statement"]))
+    if action.startswith("superseded"):
+        print("  replaces: %s (marked superseded; it no longer shows anywhere)" % action.split(" ", 1)[1])
     print("  why: %s | source: %s | applies: %s" % (m["why"], S.source_text(m), S.where_text(m)))
+    if C.is_task_only(m):
+        print("  task rule: added to the conversation only when a prompt mentions " + ", ".join(m["applies_to"]["keywords"]))
     if changed:
         print("  updated: " + ", ".join(changed))
+    for o in suggestions[:3]:
+        print("  similar: %s: %s" % (o["id"], o["statement"][:90]))
+    if suggestions:
+        print("  If this replaces one of those, run the same save again with --replaces <id>.")
+    return 0
+
+
+def cmd_dismiss(root, argv):
+    S.state_put(root, "pending", {})
+    print("ok: nothing to save from that message")
     return 0
 
 
@@ -164,7 +191,7 @@ def main(argv):
         print(HELP)
         return 0
     root = util.project_root()
-    cmds = {"save": cmd_save, "list": cmd_list, "show": cmd_show, "retire": cmd_retire, "compile": cmd_compile}
+    cmds = {"dismiss": cmd_dismiss, "save": cmd_save, "list": cmd_list, "show": cmd_show, "retire": cmd_retire, "compile": cmd_compile}
     fn = cmds.get(argv[0])
     if not fn:
         print("once: unknown command %r\n" % argv[0], file=sys.stderr)
