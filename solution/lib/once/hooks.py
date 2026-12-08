@@ -8,6 +8,9 @@ import sys
 
 from . import compile as C
 from . import detect as D
+from . import enforce as E
+from . import expiry as X
+from . import learn as L
 from . import match as M
 from . import redact as R
 from . import store as S
@@ -26,6 +29,11 @@ STANDING = (
     "for a folder, --keywords only for a rule that matters for certain tasks (e.g. deploy); leave both out "
     "for a repo-wide rule. When the user changes an earlier rule, save the new one with the same --key or "
     "--replaces <id> (ids are shown as `[id]`), so the old one is replaced, never kept next to it. "
+    "If the rule forbids a command or touching some files, add a matcher so once can enforce it: "
+    "--match-bash REGEX (Python regex) for a command, or --match-path GLOB [--match-content REGEX] for edits. "
+    "If it holds only until something happens (\"until the redesign is merged\", a version, a date), add "
+    "--expires (e.g. branch_merged:redesign, tag:v2*, date:2027-01-31). Name the files it is about with --cites "
+    "so once notices when they change. "
     "Who and when are filled in for you. Saved rules show up in CLAUDE.md and .claude/rules/once-*.md: "
     "never edit those parts by hand."
 )
@@ -72,8 +80,20 @@ def session_start(root, data):
     S.state_put(root, "session", {"id": data.get("session_id", ""), "started": util.now_iso()})
     S.state_put(root, "injected", {"session": _session(data), "ids": []})
     S.state_put(root, "pending", {})
+    expired, flagged = X.run(root)
     C.compile_all(root)
-    _emit("SessionStart", standing())
+    parts = [standing()]
+    if expired:
+        parts.append("[once] These rules ended since the last session and were removed from CLAUDE.md and "
+                     ".claude/rules (history in .once/history.log):\n" + "\n".join(
+                         "- %s (%s) `[%s]`" % (m["statement"], m["status_reason"], m["id"]) for m in expired))
+    review = flagged + [m for m in S.load_all(root) if m["status"] == "needs_review" and m not in flagged]
+    if review:
+        parts.append("[once] These memories may be stale because the code moved. When you next work on that "
+                     "code, check each one: still right -> `once verify <id>`; changed -> `once save ... "
+                     "--replaces <id>`; no longer true -> `once retire <id> --reason \"...\"`.\n" + "\n".join(
+                         "- %s (%s) `[%s]`" % (m["statement"], m["status_reason"], m["id"]) for m in review[:10]))
+    _emit("SessionStart", "\n\n".join(parts))
 
 
 # ---------- UserPromptSubmit: capture decisions (job 1) and add task rules (job 3) ----------
@@ -100,8 +120,14 @@ def user_prompt(root, data):
                 "this turn: who and when are filled in; give --statement, --why (or \"reason not given\" and ask "
                 "once), --quote, --key, and --paths/--keywords if it only applies somewhere. If it has an end "
                 "condition (\"until X is merged\", a date, a version), add --expires. If it changes an earlier "
-                "rule, use the same --key or --replaces <id>. If it is not a lasting decision, run `once dismiss`."
+                "rule, use the same --key or --replaces <id>. If it forbids a command or an edit, add "
+                "--match-bash or --match-path/--match-content. If it is not a lasting decision, run `once dismiss`."
             )
+        conds = X.until_conditions(prompt)
+        if conds:
+            parts.append("[once] It holds only until something happens. Save it with "
+                         + " ".join('--expires "%s"' % c for c in conds)
+                         + " (adjust the name if the branch/tag is called differently).")
 
     hits = [m for m in _live(root)
             if C.is_task_only(m) and D.keyword_hits(prompt, m["applies_to"]["keywords"])]
@@ -123,11 +149,34 @@ def _edit_path(data):
 
 def pre_tool(root, data):
     tool = data.get("tool_name") or ""
+    ti = data.get("tool_input") or {}
     parts = []
+    live = _live(root)
+    relp = M.rel(root, _edit_path(data)) if tool in EDIT_TOOLS else None
+
+    # job 6: matchers. Deny from the second breach (or at once for enforce: block).
+    if tool == "Bash" or tool in EDIT_TOOLS:
+        deny, remind = E.check(root, live, tool, ti, relp)
+        if deny:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": deny}}))
+            return
+        if remind:
+            parts.append(remind)
+
     if tool in EDIT_TOOLS:
-        relp = M.rel(root, _edit_path(data))
         if relp:
-            hits = [m for m in _live(root) if M.applies_to_path(m, relp, C.scoped_paths(m))]
+            # job 2: memories about this code that may be stale
+            stale = [m for m in live if m["status"] == "needs_review" and (
+                any(c.get("path") == relp for c in m["cites"]) or M.applies_to_path(m, relp, C.scoped_paths(m)))]
+            fresh_ids = set(_not_yet_shown(root, data, ["review:" + m["id"] for m in stale]))
+            stale = [m for m in stale if "review:" + m["id"] in fresh_ids]
+            if stale:
+                parts.append("[once] You are editing code that these memories are about, and they may be stale: "
+                             "check them now. Still right -> `once verify <id>`; changed -> `once save ... "
+                             "--replaces <id>`; no longer true -> `once retire <id> --reason \"...\"`.\n" + "\n".join(
+                                 "- %s (%s) `[%s]`" % (m["statement"], m["status_reason"], m["id"]) for m in stale))
+            hits = [m for m in live if M.applies_to_path(m, relp, C.scoped_paths(m))]
             fresh = set(_not_yet_shown(root, data, [m["id"] for m in hits]))
             hits = [m for m in hits if m["id"] in fresh]
             if hits:
@@ -156,7 +205,35 @@ def stop(root, data):
     }))
 
 
+# ---------- PostToolUse / PostToolUseFailure on Bash: learn from failures (job 4) ----------
+
+def _lesson_note(m):
+    return ("[once] Learned from this session's commands and saved as a lesson (it is in CLAUDE.md now): "
+            "%s Why: %s. If this is wrong, run `once retire %s`." % (m["statement"], m["why"], m["id"]))
+
+
+def post_tool(root, data):
+    if data.get("tool_name") != "Bash":
+        return
+    m = L.record_success(root, (data.get("tool_input") or {}).get("command") or "", data.get("session_id"))
+    if m:
+        C.compile_all(root)
+        _emit("PostToolUse", _lesson_note(m))
+
+
+def post_tool_failure(root, data):
+    if data.get("tool_name") != "Bash" or data.get("is_interrupt"):
+        return
+    m = L.record_failure(root, (data.get("tool_input") or {}).get("command") or "", data.get("error") or "",
+                         data.get("session_id"))
+    if m:
+        C.compile_all(root)
+        _emit("PostToolUseFailure", _lesson_note(m))
+
+
 HANDLERS = {
+    "PostToolUse": post_tool,
+    "PostToolUseFailure": post_tool_failure,
     "SessionStart": session_start,
     "UserPromptSubmit": user_prompt,
     "PreToolUse": pre_tool,

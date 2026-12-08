@@ -51,10 +51,25 @@ class Project:
             "HOME": self.dir, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
             "CLAUDE_PROJECT_DIR": self.dir, "ONCE_DEBUG": "1",
         })
-        subprocess.run(["git", "init", "-q"], cwd=self.dir, env=self.env, check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.dir, env=self.env, check=True)
+        self.git("config", "user.email", "test@example.invalid")
         if user:
-            subprocess.run(["git", "config", "user.name", user], cwd=self.dir, env=self.env, check=True)
+            self.git("config", "user.name", user)
         self.session = "sess-1234-abcd"
+
+    def git(self, *args):
+        return subprocess.run(["git"] + list(args), cwd=self.dir, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def write(self, rel, text):
+        path = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def commit(self, msg="change"):
+        self.git("add", "-A")
+        self.git("commit", "-qm", msg, "--allow-empty")
 
     def hook(self, event, **payload):
         data = {"session_id": self.session, "cwd": self.dir, "hook_event_name": event,
@@ -394,6 +409,263 @@ class Robust(Base):
             self.p.hook("UserPromptSubmit", prompt="we decided to deploy on fridays")
         per = (time.time() - t) / 10
         self.assertLess(per, 0.3, "%.0f ms per hook" % (per * 1000))
+
+
+# ---------------- Job 6: stop a rule being broken again ----------------
+
+def deny_reason(out):
+    h = (out or {}).get("hookSpecificOutput") or {}
+    return h.get("permissionDecisionReason", "") if h.get("permissionDecision") == "deny" else ""
+
+
+class Job6Enforce(Base):
+    def bash(self, cmd):
+        return self.p.hook("PreToolUse", tool_name="Bash", tool_input={"command": cmd})
+
+    def test_first_breach_reminds_second_denies(self):
+        self.p.once("save", "--statement", "Use pnpm, never npm", "--why", "the lockfile is pnpm-lock.yaml",
+                    "--quote", "we use pnpm", "--match-bash", r"(^|[;&|\s])npm\s")
+        out = self.bash("npm install lodash")
+        self.assertEqual(deny_reason(out), "")
+        self.assertIn("Reminder", ctx(out))
+        self.assertEqual(self.p.memories()[0]["violations"], 1)
+        reason = deny_reason(self.bash("cd web && npm install"))
+        self.assertIn("Use pnpm, never npm", reason)
+        self.assertIn("Why: the lockfile is pnpm-lock.yaml", reason)
+        self.assertIn("Source: Test Person", reason)
+        self.assertIn("we use pnpm", reason)
+        self.assertEqual(self.p.memories()[0]["violations"], 2)
+        self.assertIn("blocked", self.p.read(".once/history.log"))
+
+    def test_enforce_block_denies_at_once(self):
+        self.p.once("save", "--statement", "Never force-push", "--why", "shared branches", "--match-bash",
+                    r"git\s+push\s+.*--force", "--enforce", "block")
+        self.assertIn("Never force-push", deny_reason(self.bash("git push --force origin main")))
+
+    def test_posix_classes_work(self):
+        self.p.once("save", "--statement", "No npm", "--why", "w", "--match-bash", "(^|[;&|[:space:]])npm[[:space:]]",
+                    "--enforce", "block")
+        self.assertTrue(deny_reason(self.bash("npm ci")))
+
+    def test_unrelated_and_own_commands_pass(self):
+        self.p.once("save", "--statement", "Never run `npm`", "--why", "pnpm repo", "--enforce", "block")
+        self.assertTrue(self.p.memories()[0]["match"].get("bash"), "matcher derived from the backticked command")
+        self.assertIsNone(self.bash("pnpm install"))
+        self.assertIsNone(self.bash("grep npm package.json"))
+        self.assertIsNone(self.bash("sh %s save --statement 'never npm' --why x" % ONCE))
+        self.assertTrue(deny_reason(self.bash("npm install")))
+
+    def test_derived_matcher_from_never_statement(self):
+        self.p.once("save", "--statement", "Never run `git push --force` on shared branches", "--why", "it rewrote main once")
+        m = self.p.memories()[0]
+        self.assertEqual(m["enforce"], "warn")
+        self.assertIn("Reminder", ctx(self.bash("git push --force origin feature")))
+        self.assertTrue(deny_reason(self.bash("git push --force")))
+        self.assertIsNone(self.bash("git push origin feature"))
+
+    def test_path_matcher(self):
+        self.p.once("save", "--statement", "Leave src/checkout alone until the redesign lands", "--why", "redesign in flight",
+                    "--paths", "src/checkout/**", "--match-path", "src/checkout/**")
+        edit = {"file_path": os.path.join(self.p.dir, "src/checkout/page.tsx"), "old_string": "a", "new_string": "b"}
+        self.assertIn("Reminder", ctx(self.p.hook("PreToolUse", tool_name="Edit", tool_input=edit)))
+        self.assertIn("Leave src/checkout alone", deny_reason(self.p.hook("PreToolUse", tool_name="Edit", tool_input=edit)))
+        other = {"file_path": os.path.join(self.p.dir, "src/home/page.tsx"), "content": "x"}
+        self.assertIsNone(self.p.hook("PreToolUse", tool_name="Write", tool_input=other))
+
+    def test_content_matcher(self):
+        self.p.once("save", "--statement", "No console.log in src", "--why", "noisy logs in prod", "--match-path", "src/**",
+                    "--match-content", r"console\.log\(", "--enforce", "block")
+        bad = {"file_path": "src/a.ts", "content": "console.log(1)"}
+        good = {"file_path": "src/a.ts", "content": "logger.info(1)"}
+        self.assertTrue(deny_reason(self.p.hook("PreToolUse", tool_name="Write", tool_input=bad)))
+        self.assertEqual(deny_reason(self.p.hook("PreToolUse", tool_name="Write", tool_input=good)), "")
+        multi = {"file_path": "src/b.ts", "edits": [{"old_string": "x", "new_string": "console.log(2)"}]}
+        self.assertTrue(deny_reason(self.p.hook("PreToolUse", tool_name="MultiEdit", tool_input=multi)))
+
+    def test_enforce_off_and_retired_rules_never_fire(self):
+        self.p.once("save", "--statement", "No npm", "--why", "w", "--match-bash", "npm", "--enforce", "off")
+        self.assertIsNone(self.bash("npm i"))
+        self.p.once("save", "--statement", "No yarn", "--why", "w", "--match-bash", "yarn", "--enforce", "block")
+        self.p.once("retire", [m for m in self.p.memories() if "yarn" in m["statement"]][0]["id"])
+        self.assertIsNone(self.bash("yarn add x"))
+
+
+# ---------------- Job 4: learn from what went wrong ----------------
+
+MISSING = 'Exit code 1\nnpm ERR! Missing script: "test"\nnpm ERR! A complete log is in /Users/someone/.npm/_logs/x.log'
+
+
+class Job4Learn(Base):
+    def failed(self, cmd, error):
+        return self.p.hook("PostToolUseFailure", tool_name="Bash", tool_input={"command": cmd}, error=error)
+
+    def ok(self, cmd):
+        return self.p.hook("PostToolUse", tool_name="Bash", tool_input={"command": cmd},
+                           tool_response={"stdout": "fine", "stderr": "", "interrupted": False})
+
+    def test_fix_after_failure_becomes_lesson(self):
+        self.assertIsNone(self.failed("npm test", MISSING))
+        out = self.ok("pnpm test:unit")
+        self.assertIn("Learned", ctx(out))
+        m = self.p.memories()[0]
+        self.assertEqual(m["type"], "lesson")
+        self.assertIn("`pnpm test:unit`", m["statement"])
+        self.assertIn("`npm test`", m["statement"])
+        self.assertIn("Missing script", m["why"])
+        self.assertNotIn("/Users/someone", json.dumps(m))
+        self.assertIn("once", m["source"]["who"])
+        self.assertIn("npm test", m["source"]["quote"])
+        line = [l for l in self.p.read("CLAUDE.md").splitlines() if "pnpm test:unit" in l][0]
+        self.assertIn("Why: `npm test` failed", line)
+        # next time, the failing command is stopped before it runs
+        self.assertIn("pnpm test:unit", deny_reason(self.p.hook("PreToolUse", tool_name="Bash",
+                                                                 tool_input={"command": "npm test"})))
+        self.assertIsNone(self.p.hook("PreToolUse", tool_name="Bash", tool_input={"command": "pnpm test:unit"}))
+
+    def test_same_command_succeeding_is_not_a_lesson(self):
+        self.failed("pnpm test:unit", "Exit code 1\nFAIL src/a.test.ts\nAssertionError: expected 2 to be 3")
+        self.assertIsNone(self.ok("pnpm test:unit"))
+        self.assertEqual(self.p.memories(), [])
+
+    def test_code_failure_then_other_command_is_not_a_lesson(self):
+        self.failed("pytest tests/test_a.py", "Exit code 1\nAssertionError: assert 2 == 3")
+        self.assertIsNone(self.ok("python -m pytest tests/test_b.py"))
+        self.assertEqual(self.p.memories(), [])
+
+    def test_repeated_failure_becomes_lesson_then_fix_replaces_it(self):
+        err = "Exit code 127\nzsh: command not found: poetry"
+        self.assertIsNone(self.failed("poetry run pytest", err))
+        out = self.failed("poetry run pytest -x", err)
+        self.assertIn("Learned", ctx(out))
+        m = self.p.memories()[0]
+        self.assertIn("`poetry run pytest`", m["statement"])
+        self.assertIn("failed twice", m["why"])
+        self.ok("uv run pytest")
+        live = self.p.memories("active")
+        self.assertEqual(len(live), 1)
+        self.assertIn("`uv run pytest`", live[0]["statement"])
+        self.assertEqual(len(self.p.memories("superseded")), 1)
+
+    def test_interrupt_ignored_and_secrets_never_stored(self):
+        self.assertIsNone(self.p.hook("PostToolUseFailure", tool_name="Bash", tool_input={"command": "npm test"},
+                                      error="interrupted", is_interrupt=True))
+        s = fake_secrets()
+        self.failed("curl -H 'Authorization: %s' https://api.example.invalid/deploy" % s["bearer"],
+                  "Exit code 22\ncurl: (22) error: token %s rejected, command not found" % s["github"])
+        self.ok("make deploy TOKEN=%s" % s["envval"])
+        kept = self.p.all_text()
+        for v in (s["bearer"].split(" ")[1], s["github"], s["envval"]):
+            self.assertNotIn(v, kept)
+
+
+# ---------------- Job 2: know when a rule stops applying ----------------
+
+class Job2Expire(Base):
+    def setUp(self):
+        super().setUp()
+        self.p.write("README.md", "demo\n")
+        self.p.commit("init")
+
+    def start(self):
+        self.p.session = "s-%f" % time.time()
+        return ctx(self.p.hook("SessionStart", source="startup"))
+
+    def save(self, statement, *extra):
+        self.p.once("save", "--statement", statement, "--why", "because", *extra)
+
+    def status(self, word):
+        return [m for m in self.p.memories() if word in m["statement"]][0]["status"]
+
+    def test_date_condition(self):
+        self.save("Freeze deploys for the audit", "--expires", "date:2000-01-01")
+        self.save("Keep the old banner", "--expires", "date:2999-01-01")
+        c = self.start()
+        self.assertEqual(self.status("Freeze"), "expired")
+        self.assertEqual(self.status("banner"), "active")
+        self.assertIn("Freeze deploys", c)
+        self.assertNotIn("Freeze", self.p.read("CLAUDE.md"))
+        self.assertIn("expired", self.p.read(".once/history.log"))
+        self.assertIn("2000-01-01", self.p.read(".once/history.log"))
+
+    def test_branch_merged(self):
+        self.save("Leave the checkout page alone", "--expires", "branch_merged:redesign")
+        self.p.commit("once memory")  # .once/memory is committed with the project
+        self.p.git("checkout", "-qb", "feature/redesign")
+        self.p.write("checkout.txt", "new\n")
+        self.p.commit("redesign work")
+        self.p.git("checkout", "-q", "main")
+        self.start()
+        self.assertEqual(self.status("checkout"), "active")
+        self.p.git("merge", "-q", "--no-ff", "feature/redesign", "-m", "Merge branch 'feature/redesign'")
+        self.start()
+        self.assertEqual(self.status("checkout"), "expired")
+        self.assertNotIn("checkout", self.p.read("CLAUDE.md") or "")
+
+    def test_tag_version_file_and_dep(self):
+        self.save("Support the v1 API", "--expires", "tag:v2*")
+        self.save("Keep the shim", "--expires", "file_absent:src/legacy.js")
+        self.save("No new config", "--expires", "file_exists:config/new.yml")
+        self.save("Avoid React hooks X", "--expires", "dep:react>=19")
+        self.save("Old version banner", "--expires", "version:>=2.0")
+        self.p.write("src/legacy.js", "x\n")
+        self.p.write("package.json", json.dumps({"version": "1.4.0", "dependencies": {"react": "^18.2.0"}}))
+        self.p.commit()
+        self.start()
+        self.assertEqual({m["status"] for m in self.p.memories()}, {"active"})
+        self.p.git("tag", "v2.0.0")
+        os.remove(os.path.join(self.p.dir, "src/legacy.js"))
+        self.p.write("config/new.yml", "a: 1\n")
+        self.p.write("package.json", json.dumps({"version": "2.0.0", "dependencies": {"react": "^19.0.1"}}))
+        self.start()
+        self.assertEqual({m["status"] for m in self.p.memories()}, {"expired"})
+
+    def test_until_phrases_become_conditions(self):
+        c = ctx(self.p.hook("UserPromptSubmit", prompt="Leave the checkout page alone until the redesign is merged."))
+        self.assertIn('--expires "branch_merged:redesign"', c)
+        c = ctx(self.p.hook("UserPromptSubmit", prompt="Don't touch the v1 client until v2 ships, because partners use it."))
+        self.assertIn('"tag:v2*"', c)
+        c = ctx(self.p.hook("UserPromptSubmit", prompt="Keep the banner up until 2027-01-31, we decided."))
+        self.assertIn('"date:2027-01-31"', c)
+
+    def test_bad_condition_rejected(self):
+        p = subprocess.run(["sh", ONCE, "save", "--statement", "x", "--expires", "when pigs fly"],
+                           capture_output=True, text=True, cwd=self.p.dir, env=self.p.env)
+        self.assertEqual(p.returncode, 2)
+
+    def test_drift_cited_file_changed(self):
+        self.p.write("src/pay.py", "RATE = 1\n")
+        self.p.commit()
+        self.save("Payments go through `src/pay.py` only", "--paths", "src/**")
+        m = self.p.memories()[0]
+        self.assertEqual(m["cites"][0]["path"], "src/pay.py")
+        self.assertEqual(m["cites"][0]["blob"], self.p.git("hash-object", "src/pay.py"))
+        self.start()
+        self.assertEqual(self.status("Payments"), "active")
+        self.p.write("src/pay.py", "RATE = 2\n")
+        c = self.start()
+        self.assertEqual(self.status("Payments"), "needs_review")
+        self.assertIn("may be stale", c)
+        self.assertIn("Needs review", self.p.read(".claude/rules/once-src.md"))
+        out = self.p.hook("PreToolUse", tool_name="Edit", tool_input={"file_path": "src/pay.py", "old_string": "2", "new_string": "3"})
+        self.assertIn("may be stale", ctx(out))
+        self.assertIn("once verify", ctx(out))
+        self.p.once("verify", m["id"])
+        self.assertEqual(self.status("Payments"), "active")
+        self.start()
+        self.assertEqual(self.status("Payments"), "active")
+
+    def test_drift_cited_file_or_script_gone(self):
+        self.p.write("package.json", json.dumps({"scripts": {"test:unit": "vitest"}}))
+        self.p.write("lib/old.py", "x\n")
+        self.save("Run unit tests with `pnpm test:unit`")
+        self.save("Helpers live in `lib/old.py`")
+        self.start()
+        self.assertEqual({m["status"] for m in self.p.memories()}, {"active"})
+        self.p.write("package.json", json.dumps({"scripts": {"test": "vitest"}}))
+        os.remove(os.path.join(self.p.dir, "lib/old.py"))
+        self.start()
+        self.assertEqual(self.status("pnpm test:unit"), "needs_review")
+        self.assertEqual(self.status("Helpers"), "needs_review")
 
 
 if __name__ == "__main__":

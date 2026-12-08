@@ -58,3 +58,6 @@ M1 skeleton + `plugin validate` → M2 jobs 1, 5 + redaction → M3 job 3 → M4
 - M3 change: rules with only task keywords are kept out of CLAUDE.md and every rules file; UserPromptSubmit adds them when the prompt mentions a keyword. Only repo-wide rules go in CLAUDE.md.
 - End-to-end runs must use a project outside Claude Code's temp folder: `claude -p` does not load the project CLAUDE.md there.
 - Tests: `sh solution/tests/run_tests.sh` (stdlib unittest, one scratch git repo per test; fake secrets built at runtime).
+- M4: generated command matchers only match at a command position, so `grep npm package.json` is not a breach; our own `once` CLI is never matched. Lessons learned from a fixed command are `enforce: block` (the deny says what to run instead).
+- M5: lessons are saved by the hooks themselves. A fix becomes a lesson only when the failure looked environmental (missing script, command not found, ...) and the working command has a different core, so a failing test followed by a different test run is not a lesson.
+- M6: drift hashes cited files like `git hash-object` (no git call); `once verify <id>` clears needs_review.

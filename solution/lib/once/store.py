@@ -189,8 +189,9 @@ def save(root, m):
     if not m["created"]:
         m["created"] = util.now_iso()
     m["updated"] = util.now_iso()
-    # second pass over the final text, belt and braces (the id line is our own slug: left alone)
-    text = "\n".join(l if l.startswith("id: ") else R.redact(l) for l in render(m).split("\n"))
+    # second pass over the final text, belt and braces (the id line is our own slug and cites hold
+    # git blob hashes, already redacted field by field: left alone)
+    text = "\n".join(l if l.startswith(("id: ", "cites: ")) else R.redact(l) for l in render(m).split("\n"))
     ensure_store(root)
     util.write_atomic(os.path.join(mem_dir(root), m["id"] + ".md"), text)
     return m
